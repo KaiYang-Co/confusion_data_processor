@@ -58,7 +58,7 @@ def discover_sessions(input_root: Path) -> list[SessionRecord]:
             SessionRecord(
                 session_dir=session_dir,
                 video_path=video_path,
-                session_id=str(metadata.get("session_id") or session_dir.name),
+                session_id=session_dir.name,
                 subject_id=str(metadata.get("subject_id") or "unknown_subject"),
                 reading_id=str(metadata.get("reading_id") or "unknown_reading"),
                 duration_ms=int(metadata.get("duration_ms") or 0),
