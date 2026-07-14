@@ -25,6 +25,7 @@ TARGET_FRAMES = 32
 TARGET_SIZE = 224
 MIN_DECODED_FRAMES = 20
 MIN_FACE_DETECTION_RATIO = 0.30
+DETECTION_INTERVAL_MS = 500
 OUTPUT_FPS = TARGET_FRAMES / (WINDOW_MS / 1000)
 
 ACCEPTED_FIELDS = [
@@ -240,8 +241,9 @@ def process_accepted_samples_streaming(
     results: dict[str, WindowProcessingResult] = {}
     samples = sorted(samples, key=lambda item: item.start_ms)
     fps = get_video_fps(cap)
-    frame_buffer: list[tuple[float, np.ndarray]] = []
+    frame_buffer: list[tuple[float, np.ndarray, tuple[int, int, int, int] | None, bool]] = []
     last_msec = -1.0
+    next_detection_msec = 0.0
     eof = False
 
     for sample_index, sample in enumerate(samples, start=1):
@@ -267,7 +269,14 @@ def process_accepted_samples_streaming(
             if raw_msec <= last_msec and frame_no > 0:
                 raw_msec = frame_no / fps * 1000.0
             last_msec = raw_msec
-            frame_buffer.append((raw_msec, frame))
+            face_box = None
+            detection_attempted = False
+            if raw_msec + 1 >= next_detection_msec:
+                face_box = detect_face_box(frame)
+                detection_attempted = True
+                while next_detection_msec <= raw_msec:
+                    next_detection_msec += DETECTION_INTERVAL_MS
+            frame_buffer.append((raw_msec, frame, face_box, detection_attempted))
             drop_old_frames(frame_buffer, sample.start_ms)
 
         if last_msec < sample.end_ms:
@@ -282,9 +291,16 @@ def process_accepted_samples_streaming(
                 sample.start_ms,
                 sample.end_ms,
             )
+            boxes, expected_box_count = collect_window_boxes(
+                frame_buffer,
+                sample.start_ms,
+                sample.end_ms,
+            )
             results[sample.clip_id] = process_window_frames(
                 frames=frames,
                 decoded_frame_count=unique_frame_count,
+                boxes=boxes,
+                expected_box_count=expected_box_count,
                 output_path=clip_abs_path,
             )
 
@@ -300,6 +316,8 @@ def process_accepted_samples_streaming(
 def process_window_frames(
     frames: list[np.ndarray],
     decoded_frame_count: int,
+    boxes: list[tuple[int, int, int, int]],
+    expected_box_count: int,
     output_path: Path,
 ) -> WindowProcessingResult:
     if decoded_frame_count < MIN_DECODED_FRAMES:
@@ -310,9 +328,7 @@ def process_window_frames(
         )
 
     frames = pad_or_trim_frames(frames, TARGET_FRAMES)
-    detections = [detect_face_box(frame) for frame in frames]
-    valid_boxes = [box for box in detections if box is not None]
-    face_detection_ratio = len(valid_boxes) / TARGET_FRAMES
+    face_detection_ratio = len(boxes) / max(expected_box_count, 1)
 
     if face_detection_ratio < MIN_FACE_DETECTION_RATIO:
         return WindowProcessingResult(
@@ -322,7 +338,7 @@ def process_window_frames(
             face_detection_ratio=round(face_detection_ratio, 6),
         )
 
-    crop_box = stable_crop_box(valid_boxes, frames[0].shape)
+    crop_box = stable_crop_box(boxes, frames[0].shape)
     cropped_frames = [crop_resize(frame, crop_box) for frame in frames]
 
     if not write_clip(output_path, cropped_frames):
@@ -342,7 +358,7 @@ def process_window_frames(
 
 
 def select_window_frames(
-    frame_buffer: list[tuple[float, np.ndarray]],
+    frame_buffer: list[tuple[float, np.ndarray, tuple[int, int, int, int] | None, bool]],
     start_ms: int,
     end_ms: int,
 ) -> tuple[list[np.ndarray], int]:
@@ -360,7 +376,27 @@ def select_window_frames(
     return frames, len(selected_indices)
 
 
-def drop_old_frames(frame_buffer: list[tuple[float, np.ndarray]], next_start_ms: int) -> None:
+def collect_window_boxes(
+    frame_buffer: list[tuple[float, np.ndarray, tuple[int, int, int, int] | None, bool]],
+    start_ms: int,
+    end_ms: int,
+) -> tuple[list[tuple[int, int, int, int]], int]:
+    expected = 0
+    boxes: list[tuple[int, int, int, int]] = []
+    for msec, _, box, detection_attempted in frame_buffer:
+        if start_ms - 1 <= msec <= end_ms + 1 and detection_attempted:
+            expected += 1
+            if box is not None:
+                boxes.append(box)
+    if expected == 0:
+        expected = max(1, int(math.ceil((end_ms - start_ms) / DETECTION_INTERVAL_MS)))
+    return boxes, expected
+
+
+def drop_old_frames(
+    frame_buffer: list[tuple[float, np.ndarray, tuple[int, int, int, int] | None, bool]],
+    next_start_ms: int,
+) -> None:
     keep_after = next_start_ms - 350
     while frame_buffer and frame_buffer[0][0] < keep_after:
         frame_buffer.pop(0)
