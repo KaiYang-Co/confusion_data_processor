@@ -1,0 +1,25 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local data and generated artifacts
+data/
+outputs/
+work/
+logs/
+*.pt
+*.pth
+*.onnx
+*.mp4
+*.webm
+*.avi
+*.mov
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
