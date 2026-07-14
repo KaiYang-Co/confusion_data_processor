@@ -132,45 +132,21 @@ def preprocess_dataset(
                 )
             continue
 
-        fps = get_video_fps(cap)
+        accepted_results = process_accepted_samples_streaming(
+            cap=cap,
+            samples=[sample for sample in samples if sample.status == "accepted"],
+            output_root=output_root,
+            overwrite=overwrite,
+        )
 
-        for sample_index, sample in enumerate(samples, start=1):
+        for sample in samples:
             if sample.status == "ignored":
                 ignored_rows.append(sample_to_manifest_row(sample))
                 report_rows.append(make_report_row(sample=sample))
                 continue
 
+            result = accepted_results[sample.clip_id]
             clip_rel_path = make_clip_rel_path(sample)
-            clip_abs_path = output_root / clip_rel_path
-            clip_abs_path.parent.mkdir(parents=True, exist_ok=True)
-
-            if clip_abs_path.exists() and not overwrite:
-                accepted_rows.append(
-                    make_accepted_row(
-                        sample=sample,
-                        clip_rel_path=clip_rel_path,
-                        decoded_frames=TARGET_FRAMES,
-                        face_detection_ratio=1.0,
-                    )
-                )
-                report_rows.append(
-                    make_report_row(
-                        sample=sample,
-                        clip_rel_path=clip_rel_path,
-                        decoded_frames=TARGET_FRAMES,
-                        face_detection_ratio=1.0,
-                    )
-                )
-                continue
-
-            result = process_window(
-                cap=cap,
-                fps=fps,
-                start_ms=sample.start_ms,
-                end_ms=sample.end_ms,
-                output_path=clip_abs_path,
-            )
-
             if result.status == "accepted":
                 accepted_rows.append(
                     make_accepted_row(
@@ -198,10 +174,6 @@ def preprocess_dataset(
                         face_detection_ratio=result.face_detection_ratio,
                     )
                 )
-
-            if sample_index % 100 == 0:
-                print(f"  processed {sample_index}/{len(samples)} window(s)")
-
         cap.release()
 
     write_csv(output_root / "samples.csv", ACCEPTED_FIELDS, accepted_rows)
@@ -252,20 +224,89 @@ class WindowProcessingResult:
         self.face_detection_ratio = face_detection_ratio
 
 
-def process_window(
+def process_accepted_samples_streaming(
     cap: cv2.VideoCapture,
-    fps: float,
-    start_ms: int,
-    end_ms: int,
+    samples: list[WindowSample],
+    output_root: Path,
+    overwrite: bool,
+) -> dict[str, WindowProcessingResult]:
+    """Decode a session once and process accepted samples from a rolling frame buffer.
+
+    WebM/VP9 random seeking can be unreliable in OpenCV, so this function avoids
+    repeatedly setting CAP_PROP_POS_FRAMES. It reads frames in chronological order
+    and keeps only the frames needed for the current 2-second window.
+    """
+
+    results: dict[str, WindowProcessingResult] = {}
+    samples = sorted(samples, key=lambda item: item.start_ms)
+    fps = get_video_fps(cap)
+    frame_buffer: list[tuple[float, np.ndarray]] = []
+    last_msec = -1.0
+    eof = False
+
+    for sample_index, sample in enumerate(samples, start=1):
+        clip_rel_path = make_clip_rel_path(sample)
+        clip_abs_path = output_root / clip_rel_path
+
+        if clip_abs_path.exists() and not overwrite:
+            results[sample.clip_id] = WindowProcessingResult(
+                status="accepted",
+                reason="already_exists",
+                decoded_frames=TARGET_FRAMES,
+                face_detection_ratio=1.0,
+            )
+            continue
+
+        while not eof and last_msec < sample.end_ms:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                eof = True
+                break
+            frame_no = float(cap.get(cv2.CAP_PROP_POS_FRAMES) or 0) - 1.0
+            raw_msec = float(cap.get(cv2.CAP_PROP_POS_MSEC) or 0)
+            if raw_msec <= last_msec and frame_no > 0:
+                raw_msec = frame_no / fps * 1000.0
+            last_msec = raw_msec
+            frame_buffer.append((raw_msec, frame))
+            drop_old_frames(frame_buffer, sample.start_ms)
+
+        if last_msec < sample.end_ms:
+            results[sample.clip_id] = WindowProcessingResult(
+                status="rejected",
+                reason="video_ended_before_window",
+                decoded_frames=len(frame_buffer),
+            )
+        else:
+            frames, unique_frame_count = select_window_frames(
+                frame_buffer,
+                sample.start_ms,
+                sample.end_ms,
+            )
+            results[sample.clip_id] = process_window_frames(
+                frames=frames,
+                decoded_frame_count=unique_frame_count,
+                output_path=clip_abs_path,
+            )
+
+        if sample_index % 100 == 0:
+            print(f"  processed {sample_index}/{len(samples)} accepted candidate(s)")
+
+        next_start = samples[sample_index].start_ms if sample_index < len(samples) else sample.start_ms
+        drop_old_frames(frame_buffer, next_start)
+
+    return results
+
+
+def process_window_frames(
+    frames: list[np.ndarray],
+    decoded_frame_count: int,
     output_path: Path,
 ) -> WindowProcessingResult:
-    frames = read_window_frames(cap, fps, start_ms, end_ms)
-    decoded_frames = len(frames)
-    if decoded_frames < MIN_DECODED_FRAMES:
+    if decoded_frame_count < MIN_DECODED_FRAMES:
         return WindowProcessingResult(
             status="rejected",
             reason="too_few_decoded_frames",
-            decoded_frames=decoded_frames,
+            decoded_frames=decoded_frame_count,
         )
 
     frames = pad_or_trim_frames(frames, TARGET_FRAMES)
@@ -277,7 +318,7 @@ def process_window(
         return WindowProcessingResult(
             status="rejected",
             reason="face_missing",
-            decoded_frames=decoded_frames,
+            decoded_frames=decoded_frame_count,
             face_detection_ratio=round(face_detection_ratio, 6),
         )
 
@@ -288,33 +329,41 @@ def process_window(
         return WindowProcessingResult(
             status="rejected",
             reason="video_write_failed",
-            decoded_frames=decoded_frames,
+            decoded_frames=decoded_frame_count,
             face_detection_ratio=round(face_detection_ratio, 6),
         )
 
     return WindowProcessingResult(
         status="accepted",
         reason="processed",
-        decoded_frames=decoded_frames,
+        decoded_frames=decoded_frame_count,
         face_detection_ratio=round(face_detection_ratio, 6),
     )
 
 
-def read_window_frames(
-    cap: cv2.VideoCapture,
-    fps: float,
+def select_window_frames(
+    frame_buffer: list[tuple[float, np.ndarray]],
     start_ms: int,
     end_ms: int,
-) -> list[np.ndarray]:
+) -> tuple[list[np.ndarray], int]:
     target_times = np.linspace(start_ms, end_ms, TARGET_FRAMES, endpoint=False)
     frames: list[np.ndarray] = []
+    selected_indices: set[int] = set()
+    if not frame_buffer:
+        return frames, 0
+    times = np.array([item[0] for item in frame_buffer], dtype=np.float32)
     for target_ms in target_times:
-        frame_index = max(0, int(round((target_ms / 1000.0) * fps)))
-        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
-        ok, frame = cap.read()
-        if ok and frame is not None:
-            frames.append(frame)
-    return frames
+        nearest_index = int(np.argmin(np.abs(times - target_ms)))
+        if abs(float(times[nearest_index]) - float(target_ms)) <= 250:
+            frames.append(frame_buffer[nearest_index][1])
+            selected_indices.add(nearest_index)
+    return frames, len(selected_indices)
+
+
+def drop_old_frames(frame_buffer: list[tuple[float, np.ndarray]], next_start_ms: int) -> None:
+    keep_after = next_start_ms - 350
+    while frame_buffer and frame_buffer[0][0] < keep_after:
+        frame_buffer.pop(0)
 
 
 def pad_or_trim_frames(frames: list[np.ndarray], target_count: int) -> list[np.ndarray]:
