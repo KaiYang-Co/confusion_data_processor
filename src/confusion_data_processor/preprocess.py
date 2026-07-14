@@ -24,7 +24,7 @@ from .schema import (
 TARGET_FRAMES = 32
 TARGET_SIZE = 224
 MIN_DECODED_FRAMES = 20
-MIN_FACE_DETECTION_RATIO = 0.80
+MIN_FACE_DETECTION_RATIO = 0.30
 OUTPUT_FPS = TARGET_FRAMES / (WINDOW_MS / 1000)
 
 ACCEPTED_FIELDS = [
@@ -379,7 +379,7 @@ def pad_or_trim_frames(frames: list[np.ndarray], target_count: int) -> list[np.n
 
 
 def detect_face_box(frame: np.ndarray) -> tuple[int, int, int, int] | None:
-    cascade = get_face_cascade()
+    cascades = get_face_cascades()
     height, width = frame.shape[:2]
     scale = min(1.0, 480.0 / max(width, 1))
     if scale < 1.0:
@@ -389,13 +389,16 @@ def detect_face_box(frame: np.ndarray) -> tuple[int, int, int, int] | None:
 
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     gray = cv2.equalizeHist(gray)
-    faces = cascade.detectMultiScale(
-        gray,
-        scaleFactor=1.1,
-        minNeighbors=5,
-        minSize=(32, 32),
-        flags=cv2.CASCADE_SCALE_IMAGE,
-    )
+    faces = []
+    for cascade in cascades:
+        detected = cascade.detectMultiScale(
+            gray,
+            scaleFactor=1.05,
+            minNeighbors=4,
+            minSize=(32, 32),
+            flags=cv2.CASCADE_SCALE_IMAGE,
+        )
+        faces.extend(detected)
     if len(faces) == 0:
         return None
 
@@ -488,14 +491,22 @@ def get_video_fps(cap: cv2.VideoCapture) -> float:
     return fps
 
 
-def get_face_cascade() -> cv2.CascadeClassifier:
-    if not hasattr(get_face_cascade, "_cascade"):
-        cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
-        cascade = cv2.CascadeClassifier(str(cascade_path))
-        if cascade.empty():
-            raise RuntimeError(f"Failed to load Haar cascade: {cascade_path}")
-        setattr(get_face_cascade, "_cascade", cascade)
-    return getattr(get_face_cascade, "_cascade")
+def get_face_cascades() -> list[cv2.CascadeClassifier]:
+    if not hasattr(get_face_cascades, "_cascades"):
+        cascade_names = [
+            "haarcascade_frontalface_alt2.xml",
+            "haarcascade_frontalface_alt.xml",
+            "haarcascade_frontalface_default.xml",
+        ]
+        cascades = []
+        for cascade_name in cascade_names:
+            cascade_path = Path(cv2.data.haarcascades) / cascade_name
+            cascade = cv2.CascadeClassifier(str(cascade_path))
+            if cascade.empty():
+                raise RuntimeError(f"Failed to load Haar cascade: {cascade_path}")
+            cascades.append(cascade)
+        setattr(get_face_cascades, "_cascades", cascades)
+    return getattr(get_face_cascades, "_cascades")
 
 
 def make_clip_rel_path(sample: WindowSample) -> Path:
