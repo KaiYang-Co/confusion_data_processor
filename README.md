@@ -107,10 +107,10 @@ Generate raw-label manifest:
 confusion-data make-manifest --input "C:\Users\86133\Desktop\original data" --output "work\samples_raw_interval_v1.csv" --label-version raw_interval_v1
 ```
 
-The video preprocessing command is reserved for the next step:
+Generate face-cropped 224 x 224 clips:
 
 ```powershell
-confusion-data preprocess --manifest "work\samples_latency_500ms_v1.csv" --output "processed_data"
+confusion-data preprocess --input "C:\Users\86133\Desktop\original data" --output "C:\Users\86133\Desktop\processed data" --label-version latency_500ms_v1
 ```
 
 ## Important data-splitting rule

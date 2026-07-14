@@ -5,6 +5,7 @@ from collections import Counter
 from pathlib import Path
 
 from .manifest import build_manifest, discover_sessions, write_manifest
+from .preprocess import preprocess_dataset
 from .schema import LATENCY_500_LABEL_VERSION, RAW_LABEL_VERSION
 
 
@@ -38,10 +39,33 @@ def main() -> None:
 
     preprocess_parser = subparsers.add_parser(
         "preprocess",
-        help="Reserved for face crop and 32-frame tensor generation.",
+        help="Generate face-cropped 2-second clips and output CSV reports.",
     )
-    preprocess_parser.add_argument("--manifest", required=True, type=Path)
-    preprocess_parser.add_argument("--output", required=True, type=Path)
+    preprocess_parser.add_argument("--input", required=True, type=Path, help="Raw data root directory.")
+    preprocess_parser.add_argument("--output", required=True, type=Path, help="Processed output root.")
+    preprocess_parser.add_argument(
+        "--label-version",
+        default=LATENCY_500_LABEL_VERSION,
+        choices=[RAW_LABEL_VERSION, LATENCY_500_LABEL_VERSION],
+        help="Label timing strategy.",
+    )
+    preprocess_parser.add_argument(
+        "--max-sessions",
+        default=None,
+        type=int,
+        help="Optional debugging limit. Omit this for full processing.",
+    )
+    preprocess_parser.add_argument(
+        "--max-samples",
+        default=None,
+        type=int,
+        help="Optional debugging limit. Omit this for full processing.",
+    )
+    preprocess_parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Regenerate clip files even when they already exist.",
+    )
 
     args = parser.parse_args()
 
@@ -70,7 +94,19 @@ def main() -> None:
         return
 
     if args.command == "preprocess":
-        raise SystemExit(
-            "Video preprocessing is intentionally not enabled in this scaffold yet. "
-            "Next step: implement face detection/cropping and 32-frame sampling."
+        summary = preprocess_dataset(
+            input_root=args.input,
+            output_root=args.output,
+            label_version=args.label_version,
+            max_sessions=args.max_sessions,
+            max_samples=args.max_samples,
+            overwrite=args.overwrite,
         )
+        print("Preprocessing finished.")
+        for key, value in summary.items():
+            print(f"{key}: {value}")
+        return
+
+
+if __name__ == "__main__":
+    main()
